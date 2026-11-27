@@ -241,6 +241,22 @@ impl Mask {
         }
     }
 
+    /// Whether the mask has a pixel inside `clip` ([x0, y0, x1, y1), as `Target::clip`).
+    pub fn touches(&self, clip: [usize; 4]) -> bool {
+        let (x0, x1) = (clip[0], clip[2].min(self.w));
+        let rows = clip[1]..clip[3].min(self.h);
+        if x0 >= x1 {
+            return false;
+        }
+        match &self.coverage {
+            Coverage::Rectangle { x, y } => x[0].max(x0) < x[1].min(x1) && y[0].max(rows.start) < y[1].min(rows.end),
+            Coverage::Pixels(bits) => rows.into_iter().any(|r| bits[r * self.w + x0..r * self.w + x1].contains(&true)),
+            Coverage::Owner(owners, i) => {
+                rows.into_iter().any(|r| owners[r * self.w + x0..r * self.w + x1].contains(i))
+            }
+        }
+    }
+
     #[inline]
     pub fn get(&self, x: usize, y: usize) -> bool {
         match &self.coverage {
