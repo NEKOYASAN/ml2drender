@@ -863,32 +863,34 @@ fn projected_masks(tiles: &[RenderTile], w: usize, h: usize, world: &[[f64; 2]],
             ((t.canonical.z, t.wrap as i64 * (1i64 << t.canonical.z) + t.canonical.x as i64, t.canonical.y as i64), i)
         })
         .collect();
-    let mut owners = vec![u32::MAX; w * h];
+    let mut owners = raster::OwnerMap::new(w, h, tiles.len());
     // Neighboring pixels mostly fall in the same tiles: the last lookup per zoom.
     type Lookup = ((i64, i64), Option<usize>);
     let mut last: Vec<Option<Lookup>> = vec![None; zooms.len()];
-    for (p, m) in world.iter().enumerate() {
-        if m[0].is_nan() {
-            continue;
-        }
-        let x = central_x.map_or(m[0], |c| m[0] - (m[0] - c).round());
-        let found = zooms.iter().zip(&mut last).find_map(|(&z, last)| {
-            let n = (1u64 << z) as f64;
-            let key = ((x * n).floor() as i64, (m[1] * n).floor() as i64);
-            match *last {
-                Some((k, i)) if k == key => i,
-                _ => {
-                    let i = index.get(&(z, key.0, key.1)).copied();
-                    *last = Some((key, i));
-                    i
-                }
+    for (py, row) in world.chunks_exact(w.max(1)).enumerate() {
+        for (px, m) in row.iter().enumerate() {
+            if m[0].is_nan() {
+                continue;
             }
-        });
-        if let Some(i) = found {
-            owners[p] = i as u32;
+            let x = central_x.map_or(m[0], |c| m[0] - (m[0] - c).round());
+            let found = zooms.iter().zip(&mut last).find_map(|(&z, last)| {
+                let n = (1u64 << z) as f64;
+                let key = ((x * n).floor() as i64, (m[1] * n).floor() as i64);
+                match *last {
+                    Some((k, i)) if k == key => i,
+                    _ => {
+                        let i = index.get(&(z, key.0, key.1)).copied();
+                        *last = Some((key, i));
+                        i
+                    }
+                }
+            });
+            if let Some(i) = found {
+                owners.set(px, py, i as u32);
+            }
         }
     }
-    Mask::from_owners(w, h, owners, tiles.len())
+    owners.into_masks()
 }
 
 pub(crate) fn dummy_tile() -> RenderTile {

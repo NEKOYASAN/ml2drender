@@ -965,11 +965,10 @@ impl Renderer {
     /// Resolved tiles of a vector/GeoJSON source with their decoded layers (sliced when
     /// overzoomed).
     /// Each also gets its bucket cache.
-    /// Calls `f` with the source's resolved tiles: their clip masks and `layer`'s features.
-    /// `f` of the tiles of `src` for `layer`, drawn into a `w` x `h` target whose pixels outside
-    /// `clip` are not kept. Fill and line layers are clipped to each tile's mask (MapLibre's
-    /// stencil), so they skip tiles whose mask has no pixel inside `clip` (a tile read only for
-    /// the labels of a margin) and build no bucket for them.
+    /// Calls `f` with the source's resolved tiles: their clip masks and `layer`'s features, for a
+    /// `w` x `h` target whose pixels outside `clip` are not kept. Fill and line layers are clipped
+    /// to each tile's mask (MapLibre's stencil), so they get no tile whose mask has no pixel inside
+    /// `clip` (a tile read only for the labels of a margin), and build no bucket for it.
     fn with_tiles<R>(
         &self,
         ctx: &render::Ctx,

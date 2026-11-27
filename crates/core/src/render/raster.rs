@@ -216,18 +216,52 @@ enum Coverage {
     },
     Pixels(Vec<bool>),
     /// The pixels whose entry in a row-major map shared by disjoint masks is this one's index.
-    Owner(Rc<Vec<u32>>, u32),
+    Owner(Rc<Owners>, u32),
+}
+
+/// The owner of each pixel, shared by disjoint masks (see `OwnerMap`).
+struct Owners {
+    /// Row-major mask index of each pixel; `u32::MAX` for none.
+    map: Vec<u32>,
+    /// By mask index: 1 + the largest distance of its pixels from the image's edge (0: no pixel),
+    /// so a mask has a pixel inside a clip inset by `m` on every side if and only if it is above `m`.
+    depth: Vec<usize>,
+}
+
+/// Disjoint masks of a `w` x `h` image, built by giving each pixel at most one owner.
+pub struct OwnerMap {
+    w: usize,
+    h: usize,
+    owners: Owners,
+}
+
+impl OwnerMap {
+    /// No pixel owned yet by any of `count` masks.
+    pub fn new(w: usize, h: usize, count: usize) -> OwnerMap {
+        OwnerMap { w, h, owners: Owners { map: vec![u32::MAX; w * h], depth: vec![0; count] } }
+    }
+
+    /// Gives pixel (`x`, `y`), which has no owner yet, to mask `i` (below the count).
+    #[inline]
+    pub fn set(&mut self, x: usize, y: usize, i: u32) {
+        // A former owner would keep its depth (it would only skip fewer tiles).
+        debug_assert_eq!(self.owners.map[y * self.w + x], u32::MAX, "pixel ({x}, {y}) already owned");
+        self.owners.map[y * self.w + x] = i;
+        let depth = &mut self.owners.depth[i as usize];
+        *depth = (*depth).max(x.min(y).min(self.w - 1 - x).min(self.h - 1 - y) + 1);
+    }
+
+    /// The masks, by index.
+    pub fn into_masks(self) -> Vec<Mask> {
+        let (w, h, count) = (self.w, self.h, self.owners.depth.len() as u32);
+        let owners = Rc::new(self.owners);
+        (0..count).map(|i| Mask { w, h, coverage: Coverage::Owner(Rc::clone(&owners), i) }).collect()
+    }
 }
 
 impl Mask {
     pub fn empty() -> Mask {
         Mask { w: 0, h: 0, coverage: Coverage::Rectangle { x: [0, 0], y: [0, 0] } }
-    }
-
-    /// Disjoint masks from the index of each pixel's mask (row-major; `u32::MAX` for none).
-    pub fn from_owners(w: usize, h: usize, owners: Vec<u32>, count: usize) -> Vec<Mask> {
-        let owners = Rc::new(owners);
-        (0..count as u32).map(|i| Mask { w, h, coverage: Coverage::Owner(Rc::clone(&owners), i) }).collect()
     }
 
     /// The part of row `y`'s pixels `x0..x1` inside a rectangular mask (`None` for other masks).
@@ -241,36 +275,42 @@ impl Mask {
         }
     }
 
-    /// `touches` of each of `masks`. Masks sharing one owner map (`from_owners`) are answered in
-    /// one pass over it, not one per mask.
+    /// `touches` of each of `masks` (any of them, in any order). Masks of one `OwnerMap` answer a
+    /// clip inset equally on every side (`Target::clip` with a margin) from the map's depths, and
+    /// any other clip in one pass over the map, not one per mask.
     pub fn touching(masks: &[Mask], clip: [usize; 4]) -> Vec<bool> {
         let shared = match masks.first().map(|m| &m.coverage) {
-            Some(Coverage::Owner(first, _)) => masks
+            Some(Coverage::Owner(first, _)) if masks[0].inset(clip).is_none() => masks
                 .iter()
                 .all(|m| matches!(&m.coverage, Coverage::Owner(o, _) if Rc::ptr_eq(o, first)))
-                .then_some((first, masks[0].w, masks[0].h)),
+                .then_some(first),
             _ => None,
         };
-        let Some((owners, w, h)) = shared else { return masks.iter().map(|m| m.touches(clip)).collect() };
-        // Owner index → whether it owns a pixel inside `clip`.
-        let mut owned = vec![false; masks.len()];
+        let Some(owners) = shared else { return masks.iter().map(|m| m.touches(clip)).collect() };
+        let index = |m: &Mask| match m.coverage {
+            Coverage::Owner(_, i) => i as usize,
+            _ => unreachable!(),
+        };
+        // Mask index → whether it owns a pixel inside `clip`.
+        let mut owned = vec![false; masks.iter().map(|m| index(m) + 1).max().unwrap_or(0)];
+        let (w, h) = (masks[0].w, masks[0].h);
         let (x0, x1) = (clip[0], clip[2].min(w));
         if x0 < x1 {
             for r in clip[1]..clip[3].min(h) {
-                for &o in &owners[r * w + x0..r * w + x1] {
+                for &o in &owners.map[r * w + x0..r * w + x1] {
                     if let Some(b) = owned.get_mut(o as usize) {
                         *b = true;
                     }
                 }
             }
         }
-        masks
-            .iter()
-            .map(|m| match &m.coverage {
-                Coverage::Owner(_, i) => owned[*i as usize],
-                _ => unreachable!(),
-            })
-            .collect()
+        masks.iter().map(|m| owned[index(m)]).collect()
+    }
+
+    /// `m` when `clip` is the image inset by `m` on every side.
+    fn inset(&self, clip: [usize; 4]) -> Option<usize> {
+        let m = clip[0];
+        (clip[1] == m && clip[2] == self.w.saturating_sub(m) && clip[3] == self.h.saturating_sub(m)).then_some(m)
     }
 
     /// Whether the mask has a pixel inside `clip` ([x0, y0, x1, y1), as `Target::clip`).
@@ -283,9 +323,10 @@ impl Mask {
         match &self.coverage {
             Coverage::Rectangle { x, y } => x[0].max(x0) < x[1].min(x1) && y[0].max(rows.start) < y[1].min(rows.end),
             Coverage::Pixels(bits) => rows.into_iter().any(|r| bits[r * self.w + x0..r * self.w + x1].contains(&true)),
-            Coverage::Owner(owners, i) => {
-                rows.into_iter().any(|r| owners[r * self.w + x0..r * self.w + x1].contains(i))
-            }
+            Coverage::Owner(owners, i) => match self.inset(clip) {
+                Some(m) => owners.depth[*i as usize] > m,
+                None => rows.into_iter().any(|r| owners.map[r * self.w + x0..r * self.w + x1].contains(i)),
+            },
         }
     }
 
@@ -294,7 +335,7 @@ impl Mask {
         match &self.coverage {
             Coverage::Rectangle { x: xs, y: ys } => x >= xs[0] && x < xs[1] && y >= ys[0] && y < ys[1],
             Coverage::Pixels(bits) => bits[y * self.w + x],
-            Coverage::Owner(owners, i) => owners[y * self.w + x] == *i,
+            Coverage::Owner(owners, i) => owners.map[y * self.w + x] == *i,
         }
     }
 
@@ -307,7 +348,7 @@ impl Mask {
                 }
                 self.coverage = Coverage::Pixels(bits);
             }
-            Coverage::Owner(owners, i) => self.coverage = Coverage::Pixels(owners.iter().map(|o| o == i).collect()),
+            Coverage::Owner(owners, i) => self.coverage = Coverage::Pixels(owners.map.iter().map(|o| o == i).collect()),
             Coverage::Pixels(_) => {}
         }
         let Coverage::Pixels(bits) = &mut self.coverage else { unreachable!() };
@@ -323,7 +364,7 @@ impl Mask {
                 }
             }
             Coverage::Owner(owners, i) => {
-                for (b, o) in bits.iter_mut().zip(owners.iter()) {
+                for (b, o) in bits.iter_mut().zip(owners.map.iter()) {
                     *b = *b && o != i;
                 }
             }
@@ -643,16 +684,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn touching_of_shared_owners_matches_each_mask() {
-        // 8 x 4 pixels owned by masks 0 (left half), 1 (right half) and 2 (none); one row unowned.
-        let (w, h) = (8, 4);
-        let owners: Vec<u32> = (0..w * h).map(|p| if p / w == 3 { u32::MAX } else { (p % w >= 4) as u32 }).collect();
-        let masks = Mask::from_owners(w, h, owners, 3);
-        for clip in [[0, 0, 8, 4], [1, 1, 3, 3], [4, 0, 8, 2], [0, 3, 8, 4], [2, 2, 2, 4], [6, 1, 20, 20]] {
-            let each: Vec<bool> = masks.iter().map(|m| m.touches(clip)).collect();
-            assert_eq!(Mask::touching(&masks, clip), each, "{clip:?}");
+    fn owner_masks_touch_clips_as_their_pixels_do() {
+        // 9 x 6 pixels: mask 0 owns the left part, 1 the right part, 2 one pixel at (6, 4), 3 none;
+        // the top row has no owner.
+        let (w, h) = (9, 6);
+        let owner = |x: usize, y: usize| match (x, y) {
+            (_, 0) => None,
+            (6, 4) => Some(2),
+            (x, _) => Some((x >= 5) as u32),
+        };
+        let mut map = OwnerMap::new(w, h, 4);
+        for y in 0..h {
+            for x in 0..w {
+                if let Some(i) = owner(x, y) {
+                    map.set(x, y, i);
+                }
+            }
         }
-        assert_eq!(Mask::touching(&masks, [1, 1, 3, 3]), [true, false, false]);
+        let masks = map.into_masks();
+        // Insets (answered from depths), other clips (one pass over the map), and empty ones.
+        let mut clips = (0..5).map(|m| [m, m, w.saturating_sub(m), h.saturating_sub(m)]).collect::<Vec<_>>();
+        clips.extend([[1, 1, 3, 3], [5, 0, 9, 2], [0, 5, 9, 6], [2, 2, 2, 6], [6, 4, 20, 20], [0, 0, 9, 1]]);
+        for clip in clips {
+            let expected: Vec<bool> = (0..4)
+                .map(|i| {
+                    (clip[1]..clip[3].min(h)).any(|y| (clip[0]..clip[2].min(w)).any(|x| owner(x, y) == Some(i as u32)))
+                })
+                .collect();
+            let each: Vec<bool> = masks.iter().map(|m| m.touches(clip)).collect();
+            assert_eq!(each, expected, "{clip:?}");
+            assert_eq!(Mask::touching(&masks, clip), expected, "{clip:?}");
+            // Any subset, in any order.
+            assert_eq!(Mask::touching(&masks[1..], clip), expected[1..], "{clip:?}");
+            assert_eq!(Mask::touching(&masks[2..3], clip), expected[2..3], "{clip:?}");
+            let reversed: Vec<Mask> = masks.iter().rev().cloned().collect();
+            assert_eq!(Mask::touching(&reversed, clip), expected.iter().rev().copied().collect::<Vec<_>>());
+        }
     }
 
     #[test]
