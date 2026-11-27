@@ -241,6 +241,38 @@ impl Mask {
         }
     }
 
+    /// `touches` of each of `masks`. Masks sharing one owner map (`from_owners`) are answered in
+    /// one pass over it, not one per mask.
+    pub fn touching(masks: &[Mask], clip: [usize; 4]) -> Vec<bool> {
+        let shared = match masks.first().map(|m| &m.coverage) {
+            Some(Coverage::Owner(first, _)) => masks
+                .iter()
+                .all(|m| matches!(&m.coverage, Coverage::Owner(o, _) if Rc::ptr_eq(o, first)))
+                .then_some((first, masks[0].w, masks[0].h)),
+            _ => None,
+        };
+        let Some((owners, w, h)) = shared else { return masks.iter().map(|m| m.touches(clip)).collect() };
+        // Owner index → whether it owns a pixel inside `clip`.
+        let mut owned = vec![false; masks.len()];
+        let (x0, x1) = (clip[0], clip[2].min(w));
+        if x0 < x1 {
+            for r in clip[1]..clip[3].min(h) {
+                for &o in &owners[r * w + x0..r * w + x1] {
+                    if let Some(b) = owned.get_mut(o as usize) {
+                        *b = true;
+                    }
+                }
+            }
+        }
+        masks
+            .iter()
+            .map(|m| match &m.coverage {
+                Coverage::Owner(_, i) => owned[*i as usize],
+                _ => unreachable!(),
+            })
+            .collect()
+    }
+
     /// Whether the mask has a pixel inside `clip` ([x0, y0, x1, y1), as `Target::clip`).
     pub fn touches(&self, clip: [usize; 4]) -> bool {
         let (x0, x1) = (clip[0], clip[2].min(self.w));
@@ -609,6 +641,19 @@ pub fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn touching_of_shared_owners_matches_each_mask() {
+        // 8 x 4 pixels owned by masks 0 (left half), 1 (right half) and 2 (none); one row unowned.
+        let (w, h) = (8, 4);
+        let owners: Vec<u32> = (0..w * h).map(|p| if p / w == 3 { u32::MAX } else { (p % w >= 4) as u32 }).collect();
+        let masks = Mask::from_owners(w, h, owners, 3);
+        for clip in [[0, 0, 8, 4], [1, 1, 3, 3], [4, 0, 8, 2], [0, 3, 8, 4], [2, 2, 2, 4], [6, 1, 20, 20]] {
+            let each: Vec<bool> = masks.iter().map(|m| m.touches(clip)).collect();
+            assert_eq!(Mask::touching(&masks, clip), each, "{clip:?}");
+        }
+        assert_eq!(Mask::touching(&masks, [1, 1, 3, 3]), [true, false, false]);
+    }
 
     #[test]
     fn round_matches_std() {

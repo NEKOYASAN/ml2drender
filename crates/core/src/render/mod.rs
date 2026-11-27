@@ -365,7 +365,7 @@ impl<'a> Ctx<'a> {
         if let Some(cached) = self.touching.borrow().get(&key) {
             return Rc::clone(cached);
         }
-        let touching = Rc::new(self.masks(tiles, w, h).iter().map(|m| m.touches(clip)).collect::<Vec<_>>());
+        let touching = Rc::new(Mask::touching(&self.masks(tiles, w, h), clip));
         self.touching.borrow_mut().insert(key, Rc::clone(&touching));
         touching
     }

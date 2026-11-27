@@ -982,7 +982,8 @@ impl Renderer {
         let layers_by_tile = self.tile_layers(src);
         let render_tiles: Vec<RenderTile> = layers_by_tile.iter().map(|r| r.0).collect();
         let masks = ctx.masks(&render_tiles, w, h);
-        let clipped = matches!(layer.ty.as_str(), "fill" | "line");
+        // Without a margin every pixel is kept: no tile to skip, and no mask to scan.
+        let clipped = matches!(layer.ty.as_str(), "fill" | "line") && clip != [0, 0, w, h];
         let touching = clipped.then(|| ctx.masks_touching(&render_tiles, w, h, clip));
         let tiles: Vec<render::TileFeatures> = layers_by_tile
             .iter()
