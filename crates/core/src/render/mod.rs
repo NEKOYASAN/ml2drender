@@ -330,7 +330,12 @@ impl<'a> Ctx<'a> {
             return Rc::clone(cached);
         }
         if let Some(world) = self.transform.pixel_world().filter(|p| p.len() == w * h) {
-            let masks = Rc::new(projected_masks(tiles, w, h, world, self.transform.central_x()));
+            let masks = Rc::new(projected_masks(
+                tiles,
+                (w, h, self.transform.output_margin()),
+                world,
+                self.transform.central_x(),
+            ));
             self.masks.borrow_mut().insert(key, Rc::clone(&masks));
             return masks;
         }
@@ -851,7 +856,12 @@ pub fn draw_fill(
 /// Tile masks of a projected output: each pixel belongs to the highest-zoom tile containing its
 /// Mercator position (tile boundaries curve there, so they are not drawn as quads), unwrapped
 /// to within 0.5 of `central_x` like the drawn geometry.
-fn projected_masks(tiles: &[RenderTile], w: usize, h: usize, world: &[[f64; 2]], central_x: Option<f64>) -> Vec<Mask> {
+fn projected_masks(
+    tiles: &[RenderTile],
+    (w, h, margin): (usize, usize, usize),
+    world: &[[f64; 2]],
+    central_x: Option<f64>,
+) -> Vec<Mask> {
     let mut zooms: Vec<u8> = tiles.iter().map(|t| t.canonical.z).collect();
     zooms.sort_unstable_by(|a, b| b.cmp(a));
     zooms.dedup();
@@ -863,30 +873,48 @@ fn projected_masks(tiles: &[RenderTile], w: usize, h: usize, world: &[[f64; 2]],
             ((t.canonical.z, t.wrap as i64 * (1i64 << t.canonical.z) + t.canonical.x as i64, t.canonical.y as i64), i)
         })
         .collect();
-    let mut owners = raster::OwnerMap::new(w, h, tiles.len());
+    let mut owners = raster::OwnerMap::new(w, h, tiles.len(), margin);
     // Neighboring pixels mostly fall in the same tiles: the last lookup per zoom.
     type Lookup = ((i64, i64), Option<usize>);
     let mut last: Vec<Option<Lookup>> = vec![None; zooms.len()];
-    for (py, row) in world.chunks_exact(w.max(1)).enumerate() {
-        for (px, m) in row.iter().enumerate() {
-            if m[0].is_nan() {
-                continue;
-            }
-            let x = central_x.map_or(m[0], |c| m[0] - (m[0] - c).round());
-            let found = zooms.iter().zip(&mut last).find_map(|(&z, last)| {
-                let n = (1u64 << z) as f64;
-                let key = ((x * n).floor() as i64, (m[1] * n).floor() as i64);
-                match *last {
-                    Some((k, i)) if k == key => i,
-                    _ => {
-                        let i = index.get(&(z, key.0, key.1)).copied();
-                        *last = Some((key, i));
-                        i
-                    }
+    let mut owner = |m: &[f64; 2]| -> Option<u32> {
+        if m[0].is_nan() {
+            return None;
+        }
+        let x = central_x.map_or(m[0], |c| m[0] - (m[0] - c).round());
+        let found = zooms.iter().zip(&mut last).find_map(|(&z, last)| {
+            let n = (1u64 << z) as f64;
+            let key = ((x * n).floor() as i64, (m[1] * n).floor() as i64);
+            match *last {
+                Some((k, i)) if k == key => i,
+                _ => {
+                    let i = index.get(&(z, key.0, key.1)).copied();
+                    *last = Some((key, i));
+                    i
                 }
-            });
-            if let Some(i) = found {
-                owners.set(px, py, i as u32);
+            }
+        });
+        found.map(|i| i as u32)
+    };
+    for (py, row) in world.chunks_exact(w.max(1)).enumerate() {
+        // Pixels inside the margin are given apart; rows without any (all rows without a
+        // margin) check nothing.
+        let inside = owners.inside(py);
+        if inside.is_empty() {
+            for (px, m) in row.iter().enumerate() {
+                if let Some(i) = owner(m) {
+                    owners.set(px, py, i);
+                }
+            }
+            continue;
+        }
+        for (px, m) in row.iter().enumerate() {
+            if let Some(i) = owner(m) {
+                if inside.contains(&px) {
+                    owners.set_inside(px, py, i);
+                } else {
+                    owners.set(px, py, i);
+                }
             }
         }
     }

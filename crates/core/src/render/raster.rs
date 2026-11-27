@@ -223,39 +223,62 @@ enum Coverage {
 struct Owners {
     /// Row-major mask index of each pixel; `u32::MAX` for none.
     map: Vec<u32>,
-    /// By mask index: 1 + the largest distance of its pixels from the image's edge (0: no pixel),
-    /// so a mask has a pixel inside a clip inset by `m` on every side if and only if it is above `m`.
-    depth: Vec<usize>,
+    /// The margin of the image (pixels cropped from each side), and by mask index whether the mask
+    /// owns a pixel inside it; `None` without a margin.
+    inside: Option<(usize, Vec<bool>)>,
 }
 
-/// Disjoint masks of a `w` x `h` image, built by giving each pixel at most one owner.
+/// Disjoint masks of a `w` x `h` image, built by giving each pixel at most one owner. With a
+/// margin, the pixels inside it are given with `set_inside`, which records their owners, so that
+/// whether a mask has a pixel inside the margin is known without reading the map again.
 pub struct OwnerMap {
     w: usize,
     h: usize,
+    count: usize,
     owners: Owners,
 }
 
 impl OwnerMap {
-    /// No pixel owned yet by any of `count` masks.
-    pub fn new(w: usize, h: usize, count: usize) -> OwnerMap {
-        OwnerMap { w, h, owners: Owners { map: vec![u32::MAX; w * h], depth: vec![0; count] } }
+    /// No pixel owned yet by any of `count` masks, in an image with `margin` pixels cropped from
+    /// each side.
+    pub fn new(w: usize, h: usize, count: usize, margin: usize) -> OwnerMap {
+        let inside = (margin > 0).then(|| (margin, vec![false; count]));
+        OwnerMap { w, h, count, owners: Owners { map: vec![u32::MAX; w * h], inside } }
     }
 
-    /// Gives pixel (`x`, `y`), which has no owner yet, to mask `i` (below the count).
+    /// The pixels of row `y` inside the margin (none without a margin: use `set` for all).
+    pub fn inside(&self, y: usize) -> std::ops::Range<usize> {
+        match self.owners.inside {
+            Some((m, _)) if y >= m && y + m < self.h => m..self.w.saturating_sub(m),
+            _ => 0..0,
+        }
+    }
+
+    /// Gives pixel (`x`, `y`), which has no owner yet and is not `inside` its row, to mask `i`
+    /// (below the count).
     #[inline]
     pub fn set(&mut self, x: usize, y: usize, i: u32) {
-        // A former owner would keep its depth (it would only skip fewer tiles).
         debug_assert_eq!(self.owners.map[y * self.w + x], u32::MAX, "pixel ({x}, {y}) already owned");
+        debug_assert!(!self.inside(y).contains(&x), "pixel ({x}, {y}) inside the margin");
         self.owners.map[y * self.w + x] = i;
-        let depth = &mut self.owners.depth[i as usize];
-        *depth = (*depth).max(x.min(y).min(self.w - 1 - x).min(self.h - 1 - y) + 1);
+    }
+
+    /// `set` of a pixel `inside` its row.
+    #[inline]
+    pub fn set_inside(&mut self, x: usize, y: usize, i: u32) {
+        debug_assert_eq!(self.owners.map[y * self.w + x], u32::MAX, "pixel ({x}, {y}) already owned");
+        debug_assert!(self.inside(y).contains(&x), "pixel ({x}, {y}) not inside the margin");
+        self.owners.map[y * self.w + x] = i;
+        if let Some((_, inside)) = &mut self.owners.inside {
+            inside[i as usize] = true;
+        }
     }
 
     /// The masks, by index.
     pub fn into_masks(self) -> Vec<Mask> {
-        let (w, h, count) = (self.w, self.h, self.owners.depth.len() as u32);
+        let (w, h, count) = (self.w, self.h, self.count);
         let owners = Rc::new(self.owners);
-        (0..count).map(|i| Mask { w, h, coverage: Coverage::Owner(Rc::clone(&owners), i) }).collect()
+        (0..count as u32).map(|i| Mask { w, h, coverage: Coverage::Owner(Rc::clone(&owners), i) }).collect()
     }
 }
 
@@ -275,12 +298,12 @@ impl Mask {
         }
     }
 
-    /// `touches` of each of `masks` (any of them, in any order). Masks of one `OwnerMap` answer a
-    /// clip inset equally on every side (`Target::clip` with a margin) from the map's depths, and
-    /// any other clip in one pass over the map, not one per mask.
+    /// `touches` of each of `masks` (any of them, in any order). Masks of one `OwnerMap` answer the
+    /// clip of its margin from what it recorded, and any other clip in one pass over the map, not
+    /// one per mask.
     pub fn touching(masks: &[Mask], clip: [usize; 4]) -> Vec<bool> {
         let shared = match masks.first().map(|m| &m.coverage) {
-            Some(Coverage::Owner(first, _)) if masks[0].inset(clip).is_none() => masks
+            Some(Coverage::Owner(first, _)) if masks[0].recorded(clip).is_none() => masks
                 .iter()
                 .all(|m| matches!(&m.coverage, Coverage::Owner(o, _) if Rc::ptr_eq(o, first)))
                 .then_some(first),
@@ -307,10 +330,13 @@ impl Mask {
         masks.iter().map(|m| owned[index(m)]).collect()
     }
 
-    /// `m` when `clip` is the image inset by `m` on every side.
-    fn inset(&self, clip: [usize; 4]) -> Option<usize> {
-        let m = clip[0];
-        (clip[1] == m && clip[2] == self.w.saturating_sub(m) && clip[3] == self.h.saturating_sub(m)).then_some(m)
+    /// For a mask of an `OwnerMap` whose margin `clip` is (the image without it), whether it has
+    /// a pixel inside.
+    fn recorded(&self, clip: [usize; 4]) -> Option<bool> {
+        let Coverage::Owner(owners, i) = &self.coverage else { return None };
+        let (m, inside) = owners.inside.as_ref()?;
+        let margin = [*m, *m, self.w.saturating_sub(*m), self.h.saturating_sub(*m)];
+        (clip == margin).then(|| inside[*i as usize])
     }
 
     /// Whether the mask has a pixel inside `clip` ([x0, y0, x1, y1), as `Target::clip`).
@@ -323,10 +349,9 @@ impl Mask {
         match &self.coverage {
             Coverage::Rectangle { x, y } => x[0].max(x0) < x[1].min(x1) && y[0].max(rows.start) < y[1].min(rows.end),
             Coverage::Pixels(bits) => rows.into_iter().any(|r| bits[r * self.w + x0..r * self.w + x1].contains(&true)),
-            Coverage::Owner(owners, i) => match self.inset(clip) {
-                Some(m) => owners.depth[*i as usize] > m,
-                None => rows.into_iter().any(|r| owners.map[r * self.w + x0..r * self.w + x1].contains(i)),
-            },
+            Coverage::Owner(owners, i) => self
+                .recorded(clip)
+                .unwrap_or_else(|| rows.into_iter().any(|r| owners.map[r * self.w + x0..r * self.w + x1].contains(i))),
         }
     }
 
@@ -687,38 +712,45 @@ mod tests {
     fn owner_masks_touch_clips_as_their_pixels_do() {
         // 9 x 6 pixels: mask 0 owns the left part, 1 the right part, 2 one pixel at (6, 4), 3 none;
         // the top row has no owner.
-        let (w, h) = (9, 6);
+        let (w, h): (usize, usize) = (9, 6);
         let owner = |x: usize, y: usize| match (x, y) {
             (_, 0) => None,
             (6, 4) => Some(2),
             (x, _) => Some((x >= 5) as u32),
         };
-        let mut map = OwnerMap::new(w, h, 4);
-        for y in 0..h {
-            for x in 0..w {
-                if let Some(i) = owner(x, y) {
-                    map.set(x, y, i);
-                }
-            }
-        }
-        let masks = map.into_masks();
-        // Insets (answered from depths), other clips (one pass over the map), and empty ones.
+        // Clips of a margin (recorded when it is the map's own) and others (one pass over the map).
         let mut clips = (0..5).map(|m| [m, m, w.saturating_sub(m), h.saturating_sub(m)]).collect::<Vec<_>>();
         clips.extend([[1, 1, 3, 3], [5, 0, 9, 2], [0, 5, 9, 6], [2, 2, 2, 6], [6, 4, 20, 20], [0, 0, 9, 1]]);
-        for clip in clips {
-            let expected: Vec<bool> = (0..4)
-                .map(|i| {
-                    (clip[1]..clip[3].min(h)).any(|y| (clip[0]..clip[2].min(w)).any(|x| owner(x, y) == Some(i as u32)))
-                })
-                .collect();
-            let each: Vec<bool> = masks.iter().map(|m| m.touches(clip)).collect();
-            assert_eq!(each, expected, "{clip:?}");
-            assert_eq!(Mask::touching(&masks, clip), expected, "{clip:?}");
-            // Any subset, in any order.
-            assert_eq!(Mask::touching(&masks[1..], clip), expected[1..], "{clip:?}");
-            assert_eq!(Mask::touching(&masks[2..3], clip), expected[2..3], "{clip:?}");
-            let reversed: Vec<Mask> = masks.iter().rev().cloned().collect();
-            assert_eq!(Mask::touching(&reversed, clip), expected.iter().rev().copied().collect::<Vec<_>>());
+        for margin in [0, 1, 2, 4] {
+            let mut map = OwnerMap::new(w, h, 4, margin);
+            for y in 0..h {
+                let inside = map.inside(y);
+                for x in 0..w {
+                    match owner(x, y) {
+                        Some(i) if inside.contains(&x) => map.set_inside(x, y, i),
+                        Some(i) => map.set(x, y, i),
+                        None => {}
+                    }
+                }
+            }
+            let masks = map.into_masks();
+            for &clip in &clips {
+                let expected: Vec<bool> = (0..4)
+                    .map(|i| {
+                        (clip[1]..clip[3].min(h))
+                            .any(|y| (clip[0]..clip[2].min(w)).any(|x| owner(x, y) == Some(i as u32)))
+                    })
+                    .collect();
+                let each: Vec<bool> = masks.iter().map(|m| m.touches(clip)).collect();
+                assert_eq!(each, expected, "margin {margin}, {clip:?}");
+                assert_eq!(Mask::touching(&masks, clip), expected, "margin {margin}, {clip:?}");
+                // Any subset, in any order.
+                assert_eq!(Mask::touching(&masks[1..], clip), expected[1..], "margin {margin}, {clip:?}");
+                assert_eq!(Mask::touching(&masks[2..3], clip), expected[2..3], "margin {margin}, {clip:?}");
+                let reversed: Vec<Mask> = masks.iter().rev().cloned().collect();
+                let expected_reversed: Vec<bool> = expected.iter().rev().copied().collect();
+                assert_eq!(Mask::touching(&reversed, clip), expected_reversed, "margin {margin}, {clip:?}");
+            }
         }
     }
 
