@@ -966,29 +966,30 @@ impl Renderer {
     /// overzoomed).
     /// Each also gets its bucket cache.
     /// Calls `f` with the source's resolved tiles: their clip masks and `layer`'s features, for a
-    /// `w` x `h` target whose pixels outside `clip` are not kept. Fill and line layers are clipped
-    /// to each tile's mask (MapLibre's stencil), so they get no tile whose mask has no pixel inside
-    /// `clip` (a tile read only for the labels of a margin), and build no bucket for it.
+    /// `w` x `h` target that keeps the pixels `inside` (its `Target::clip`: all of them, or those
+    /// inside a margin). Fill and line layers are clipped to each tile's mask (MapLibre's stencil),
+    /// so they get no tile whose mask has no pixel inside (e.g. a tile read only for the labels of
+    /// a margin), and build no bucket for it.
     fn with_tiles<R>(
         &self,
         ctx: &render::Ctx,
         src: &Source,
         layer: &style::Layer,
-        (w, h, clip): (usize, usize, [usize; 4]),
+        (w, h, inside): (usize, usize, [usize; 4]),
         f: impl FnOnce(&[render::TileFeatures]) -> R,
     ) -> R {
         let empty = mvt::Layer { name: String::new(), extent: 4096, features: vec![] };
         let layers_by_tile = self.tile_layers(src);
         let render_tiles: Vec<RenderTile> = layers_by_tile.iter().map(|r| r.0).collect();
         let masks = ctx.masks(&render_tiles, w, h);
-        // Without a margin every pixel is kept: no tile to skip, and no mask to scan.
-        let clipped = matches!(layer.ty.as_str(), "fill" | "line") && clip != [0, 0, w, h];
-        let touching = clipped.then(|| ctx.masks_touching(&render_tiles, w, h, clip));
+        // Without a margin every pixel is inside: no tile to skip.
+        let skip_outside = matches!(layer.ty.as_str(), "fill" | "line") && inside != [0, 0, w, h];
+        let tiles_inside = skip_outside.then(|| ctx.tiles_inside(&render_tiles, w, h, inside));
         let tiles: Vec<render::TileFeatures> = layers_by_tile
             .iter()
             .zip(masks.iter())
             .enumerate()
-            .filter(|(i, _)| touching.as_ref().is_none_or(|t| t[*i]))
+            .filter(|(i, _)| tiles_inside.as_ref().is_none_or(|t| t[*i]))
             .map(|(_, ((rt, tl, buckets), mask))| render::TileFeatures {
                 tile: *rt,
                 mask,
@@ -1948,7 +1949,7 @@ mod tests {
     }
 
     #[test]
-    fn margin_builds_no_fill_or_line_buckets_for_tiles_outside_the_kept_area() {
+    fn margin_builds_no_fill_or_line_buckets_for_tiles_with_no_pixel_inside() {
         // A polygon over the whole world, drawn as fill and line (and circles, which are not clipped
         // to tiles): the tiles read only for the margin get no fill or line buckets, and the
         // image is the same as without a margin.
@@ -1973,12 +1974,13 @@ mod tests {
         let (plain, _) = render(0);
         let (padded, buckets) = render(32);
         assert_eq!(plain, padded);
-        let kept = TileId { z: 2, x: 1, y: 1 };
+        // The view's own tile; the others have pixels only in the margin.
+        let inside = TileId { z: 2, x: 1, y: 1 };
         assert!(buckets.len() > 1, "the margin reads the neighboring tiles");
         for (tile, groups) in buckets {
             let filled = groups.iter().any(|g| g == "f" || g == "l");
-            assert_eq!(filled, tile == kept, "{tile:?}: {groups:?}");
-            if tile == kept {
+            assert_eq!(filled, tile == inside, "{tile:?}: {groups:?}");
+            if tile == inside {
                 assert!(groups.iter().any(|g| g == "f") && groups.iter().any(|g| g == "l"));
             }
         }
