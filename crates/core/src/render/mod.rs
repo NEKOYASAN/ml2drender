@@ -358,8 +358,8 @@ impl<'a> Ctx<'a> {
         masks
     }
 
-    /// Whether each tile's mask (`masks`) has a pixel inside `inside` (`Mask::has_pixel_inside`). A
-    /// tile with none cannot change a pixel there in the layers clipped to the masks (fill, line),
+    /// Whether each tile's mask (`masks`) has a pixel in the area `inside` (`Mask::has_pixel_inside`).
+    /// A tile with none cannot change a pixel there in the layers clipped to the masks (fill, line),
     /// e.g. a tile read only for the labels of a margin.
     pub fn tiles_inside(&self, tiles: &[RenderTile], w: usize, h: usize, inside: [usize; 4]) -> Rc<Vec<bool>> {
         let key = (w, h, tiles.to_vec(), inside);
@@ -851,8 +851,8 @@ pub fn draw_fill(
 
 /// Tile masks of a projected output: each pixel belongs to the highest-zoom tile containing its
 /// Mercator position (tile boundaries curve there, so they are not drawn as quads), unwrapped
-/// to within 0.5 of `central_x` like the drawn geometry. The masks record which have a pixel
-/// inside `margin` (see `OwnerMap`).
+/// to within 0.5 of `central_x` like the drawn geometry. The masks also record which of them have
+/// a pixel inside the output's `margin` (see `OwnerMap`).
 fn projected_masks(
     tiles: &[RenderTile],
     w: usize,
@@ -896,8 +896,8 @@ fn projected_masks(
         found.map(|i| i as u32)
     };
     for (py, row) in world.chunks_exact(w.max(1)).enumerate() {
-        // Pixels inside the margin are given apart; rows without any (all rows without a
-        // margin) check nothing.
+        // Pixels inside the margin go through `set_inside`, which records their tiles. Rows with
+        // none (all rows when there is no margin) skip the test.
         let inside = owners.inside_row(py);
         if inside.is_empty() {
             for (px, m) in row.iter().enumerate() {

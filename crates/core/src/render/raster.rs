@@ -239,7 +239,8 @@ struct Owners {
     inside: Option<Inside>,
 }
 
-/// Which masks of an `OwnerMap` have a pixel inside the margin of its image.
+/// Which masks of an `OwnerMap` have a pixel inside its image's margin. Inside a margin means within
+/// it, in the part of the image it encloses: the pixels kept when it is cropped (`Target::clip`).
 struct Inside {
     /// Pixels cropped from each side of the image.
     margin: usize,
@@ -317,9 +318,9 @@ impl Mask {
         }
     }
 
-    /// Whether the mask has a pixel inside the area `inside` ([x0, y0, x1, y1), e.g. the
-    /// `Target::clip` of a margin). A pixel mask answers from its shape, not its pixels: after a
-    /// subtraction it may say yes where the pixels were taken away.
+    /// Whether the mask has a pixel in the area `inside` ([x0, y0, x1, y1)), such as the inside of a
+    /// margin (`Target::clip`, see `Inside`). A pixel mask answers from its shape, not its pixels:
+    /// after a subtraction it may say yes where the pixels were taken away.
     pub fn has_pixel_inside(&self, inside: [usize; 4]) -> bool {
         let (x0, x1) = (inside[0], inside[2].min(self.w));
         let rows = inside[1]..inside[3].min(self.h);
