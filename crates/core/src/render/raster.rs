@@ -214,9 +214,23 @@ enum Coverage {
         x: [usize; 2],
         y: [usize; 2],
     },
-    Pixels(Vec<bool>),
+    /// Row-major pixels, all of them `Within` the shape they were made from.
+    Pixels(Vec<bool>, Within),
     /// The pixels whose entry in a row-major map shared by disjoint masks is this one's index.
     Owner(Rc<Owners>, u32),
+}
+
+/// The shape a pixel mask was made from, which holds all its pixels (exactly them until another
+/// mask is subtracted from it): it tells whether the mask has a pixel inside a clip without
+/// reading its pixels (`Mask::touches`).
+#[derive(Clone, Copy)]
+enum Within {
+    /// The pixels `x[0]..x[1]` of rows `y[0]..y[1]`.
+    Rect { x: [usize; 2], y: [usize; 2] },
+    /// The pixels of a quad (`Mask::from_quad`).
+    Quad([[f64; 2]; 4]),
+    /// Unknown.
+    Any,
 }
 
 /// The owner of each pixel, shared by disjoint masks (see `OwnerMap`).
@@ -346,9 +360,27 @@ impl Mask {
         if x0 >= x1 {
             return false;
         }
+        let rect =
+            |x: &[usize; 2], y: &[usize; 2]| x[0].max(x0) < x[1].min(x1) && y[0].max(rows.start) < y[1].min(rows.end);
         match &self.coverage {
-            Coverage::Rectangle { x, y } => x[0].max(x0) < x[1].min(x1) && y[0].max(rows.start) < y[1].min(rows.end),
-            Coverage::Pixels(bits) => rows.into_iter().any(|r| bits[r * self.w + x0..r * self.w + x1].contains(&true)),
+            Coverage::Rectangle { x, y } => rect(x, y),
+            // From the shape, which may say yes for a mask that had pixels there subtracted (the
+            // tile is then kept): reading the pixels would cost the whole clip for each tile.
+            Coverage::Pixels(_, Within::Rect { x, y }) => rect(x, y),
+            Coverage::Pixels(_, Within::Quad(q)) => {
+                let clip = [x0, rows.start, x1, rows.end];
+                // As `from_quad` covers the quad, within `clip`: the same pixels of it, row by row.
+                [[q[0], q[1], q[2]], [q[0], q[2], q[3]]].into_iter().any(|tri| {
+                    Setup::new(clip, tri).is_some_and(|s| {
+                        let mut any = false;
+                        s.runs(|_, a, b| any |= a < b);
+                        any
+                    })
+                })
+            }
+            Coverage::Pixels(bits, Within::Any) => {
+                rows.into_iter().any(|r| bits[r * self.w + x0..r * self.w + x1].contains(&true))
+            }
             Coverage::Owner(owners, i) => self
                 .recorded(clip)
                 .unwrap_or_else(|| rows.into_iter().any(|r| owners.map[r * self.w + x0..r * self.w + x1].contains(i))),
@@ -359,7 +391,7 @@ impl Mask {
     pub fn get(&self, x: usize, y: usize) -> bool {
         match &self.coverage {
             Coverage::Rectangle { x: xs, y: ys } => x >= xs[0] && x < xs[1] && y >= ys[0] && y < ys[1],
-            Coverage::Pixels(bits) => bits[y * self.w + x],
+            Coverage::Pixels(bits, _) => bits[y * self.w + x],
             Coverage::Owner(owners, i) => owners.map[y * self.w + x] == *i,
         }
     }
@@ -371,19 +403,21 @@ impl Mask {
                 for row in y[0]..y[1] {
                     bits[row * self.w + x[0]..row * self.w + x[1]].fill(true);
                 }
-                self.coverage = Coverage::Pixels(bits);
+                self.coverage = Coverage::Pixels(bits, Within::Rect { x: *x, y: *y });
             }
-            Coverage::Owner(owners, i) => self.coverage = Coverage::Pixels(owners.map.iter().map(|o| o == i).collect()),
-            Coverage::Pixels(_) => {}
+            Coverage::Owner(owners, i) => {
+                self.coverage = Coverage::Pixels(owners.map.iter().map(|o| o == i).collect(), Within::Any)
+            }
+            Coverage::Pixels(..) => {}
         }
-        let Coverage::Pixels(bits) = &mut self.coverage else { unreachable!() };
+        let Coverage::Pixels(bits, _) = &mut self.coverage else { unreachable!() };
         match &other.coverage {
             Coverage::Rectangle { x, y } => {
                 for row in y[0]..y[1] {
                     bits[row * self.w + x[0]..row * self.w + x[1]].fill(false);
                 }
             }
-            Coverage::Pixels(other) => {
+            Coverage::Pixels(other, _) => {
                 for (b, &o) in bits.iter_mut().zip(other) {
                     *b = *b && !o;
                 }
@@ -427,7 +461,7 @@ impl Mask {
         for tri in [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] {
             for_each_pixel(w, h, tri, |x, y, _| bits[y * w + x] = true);
         }
-        Mask { w, h, coverage: Coverage::Pixels(bits) }
+        Mask { w, h, coverage: Coverage::Pixels(bits, Within::Quad(q)) }
     }
 }
 
@@ -752,6 +786,52 @@ mod tests {
                 assert_eq!(Mask::touching(&reversed, clip), expected_reversed, "margin {margin}, {clip:?}");
             }
         }
+    }
+
+    #[test]
+    fn pixel_masks_touch_clips_as_their_pixels_do() {
+        // Pixels inside `clip`, read one by one.
+        let read = |m: &Mask, clip: [usize; 4]| {
+            (clip[1]..clip[3].min(m.h)).any(|y| (clip[0]..clip[2].min(m.w)).any(|x| m.get(x, y)))
+        };
+        let (w, h) = (40, 30);
+        let clips = [
+            [0, 0, 40, 30],
+            [3, 3, 37, 27],
+            [10, 8, 30, 22],
+            [0, 0, 5, 5],
+            [35, 25, 40, 30],
+            [12, 0, 13, 30],
+            [0, 9, 40, 10],
+            [7, 7, 7, 20],
+            [20, 15, 99, 99],
+        ];
+        // Quads turned, scaled and moved around and across the image, some of them off it.
+        let mut checked = 0;
+        for step in 0..240 {
+            let angle = step as f64 * 0.137;
+            let (c, s) = (angle.cos(), angle.sin());
+            let half = 2.0 + (step % 13) as f64 * 1.7;
+            let center = [-8.0 + (step * 7 % 56) as f64 + 0.25, -6.0 + (step * 11 % 42) as f64 + 0.5];
+            let q = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]]
+                .map(|[x, y]| [center[0] + half * (c * x - s * y), center[1] + half * (s * x + c * y)]);
+            let mask = Mask::from_quad(w, h, q);
+            for clip in clips {
+                assert_eq!(mask.touches(clip), read(&mask, clip), "quad {q:?}, clip {clip:?}");
+                checked += read(&mask, clip) as usize;
+            }
+            // With a quad subtracted, the answer may only err towards yes.
+            let mut cut = mask.clone();
+            cut.subtract(&Mask::from_quad(w, h, q.map(|[x, y]| [x + 3.0, y + 1.5])));
+            for clip in clips {
+                assert!(cut.touches(clip) || !read(&cut, clip), "cut quad {q:?}, clip {clip:?}");
+            }
+        }
+        assert!(checked > 200, "the quads touch the clips often enough to test both answers");
+        // A rectangle with a hole: still answered from the rectangle.
+        let mut holed = Mask::from_quad(w, h, [[4.0, 4.0], [20.0, 4.0], [20.0, 20.0], [4.0, 20.0]]);
+        holed.subtract(&Mask::from_quad(w, h, [[8.0, 8.0], [16.0, 8.0], [16.0, 16.0], [8.0, 16.0]]));
+        assert!(holed.touches([5, 5, 7, 7]) && !holed.touches([21, 0, 40, 30]));
     }
 
     #[test]
