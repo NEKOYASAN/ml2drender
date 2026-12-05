@@ -262,7 +262,7 @@ interface WasmExports {
   renderer_set_projected_view(handle: number, projjsonPtr: number, projjsonLen: number, minX: number, minY: number, maxX: number, maxY: number, bearing: number, width: number, height: number, pixelRatio: number, margin: number): number;
   renderer_set_ticket(handle: number, ticket: number): void;
   renderer_set_keep_buckets(handle: number, keep: number): void;
-  renderer_set_map_mode(handle: number, mode: number): void;
+  renderer_set_map_mode(handle: number, mode: number): number;
   renderer_needs(handle: number): number;
   renderer_provide(handle: number, urlPtr: number, urlLen: number, dataPtr: number, dataLen: number, found: number): void;
   renderer_render(handle: number, oldest: number): number;

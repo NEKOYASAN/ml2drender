@@ -3,7 +3,7 @@
 //! where the settled state is "visible iff placed").
 
 use super::anchors::{self, P};
-use super::layout::{CollisionBox, Resolved, SymbolBucket, overlap_mode};
+use super::layout::{CollisionBox, Resolved, SymbolBucket, SymbolFeature, overlap_mode};
 use super::shaping::{self, WritingMode};
 use crate::render::{Ctx, EXTENT, num};
 use crate::style::Layer;
@@ -463,24 +463,24 @@ pub fn place(ctx: &Ctx, layers: &[LayerBuckets], tile_mode: bool) -> Vec<Vec<Vec
                 ts.priority += 1;
             }
         }
-        // The label text (Native compares hashes of it), by bucket and source feature.
-        let mut texts: crate::hash::HashMap<(usize, usize), crate::hash::HashMap<usize, String>> = Default::default();
+        // The label text (Native compares hashes of it), only for the labels crossing a border.
+        // Features by source index, per bucket with such labels.
+        let mut features: crate::hash::HashMap<(usize, usize), crate::hash::HashMap<usize, &SymbolFeature>> =
+            Default::default();
         let mut keyed: Vec<_> = intersections
             .into_iter()
             .map(|x| {
                 let (_, _, li, bi, i) = x;
                 let b = &layers[li].buckets[bi];
-                let by_feature = texts.entry((li, bi)).or_insert_with(|| {
-                    b.features
-                        .iter()
-                        .map(|f| {
-                            let text = f.text.as_ref().map(|t| t.sections.iter().map(|s| s.text.as_str()).collect());
-                            (f.f.index, text.unwrap_or_default())
-                        })
-                        .collect()
-                });
+                let by_index =
+                    features.entry((li, bi)).or_insert_with(|| b.features.iter().map(|f| (f.f.index, f)).collect());
                 let inst = &b.instances[i];
-                (x, inst.anchor, by_feature.get(&inst.feature_index).cloned().unwrap_or_default())
+                let text: String = by_index
+                    .get(&inst.feature_index)
+                    .and_then(|f| f.text.as_ref())
+                    .map(|t| t.sections.iter().map(|s| s.text.as_str()).collect())
+                    .unwrap_or_default();
+                (x, inst.anchor, text)
             })
             .collect();
         keyed.sort_by(|(a, aa, at), (b, ba, bt)| {
@@ -527,7 +527,8 @@ struct BucketPlacer<'a> {
     bucket: &'a SymbolBucket,
     owned: &'a OwnedTiles,
     tile_mode: bool,
-    viewport_y: bool,
+    /// `symbol-z-order: viewport-y`: the bucket's instances in placement order, sorted once.
+    viewport_y: Option<std::cell::OnceCell<Vec<usize>>>,
     text_optional: bool,
     icon_optional: bool,
     text_mode: Overlap,
@@ -583,7 +584,7 @@ impl<'a> BucketPlacer<'a> {
             bucket,
             owned,
             tile_mode,
-            viewport_y: res.z_order == "viewport-y",
+            viewport_y: (res.z_order == "viewport-y").then(std::cell::OnceCell::new),
             text_optional,
             icon_optional,
             text_mode,
@@ -606,14 +607,16 @@ impl<'a> BucketPlacer<'a> {
     }
 
     /// Instances of the part `start..end` in placement order.
-    fn order(&self, start: usize, end: usize) -> Vec<usize> {
-        if self.viewport_y {
-            let mut v = sorted_symbol_indexes(self.bucket, self.ctx.transform.bearing_rad);
-            v.reverse();
-            v
-        } else {
-            (start..end).collect()
-        }
+    fn order(&self, start: usize, end: usize) -> impl Iterator<Item = usize> + '_ {
+        let sorted = self.viewport_y.as_ref().map(|cell| {
+            cell.get_or_init(|| {
+                let mut v = sorted_symbol_indexes(self.bucket, self.ctx.transform.bearing_rad);
+                v.reverse();
+                v
+            })
+        });
+        let range = if sorted.is_some() { 0..0 } else { start..end };
+        sorted.into_iter().flatten().copied().chain(range)
     }
 
     /// Tile mode: an anchor in the buffer of this tile whose own tile is placed too.
@@ -751,9 +754,9 @@ impl<'a> BucketPlacer<'a> {
                     let mut mode = Overlap::Never;
                     let mut last = None;
                     for _ in 0..passes {
-                        for (anchor, offset) in &inst.anchor_offsets {
+                        for (k, (anchor, offset)) in inst.anchor_offsets.iter().enumerate() {
                             let s = variable_layout_shift(anchor, width, height, *offset, inst.text_box_scale);
-                            if !self.can_place_at(ts, text_box, *anchor == inst.anchor_offsets[0].0, s) {
+                            if !self.can_place_at(ts, text_box, k == 0, s) {
                                 continue;
                             }
                             let r = self.place_box(index, text_box, mode, &self.text_params, Some(s));

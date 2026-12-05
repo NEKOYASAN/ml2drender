@@ -141,8 +141,9 @@ struct Source {
     /// Decoded tiles; `None` when the host could not fetch (or decode) it.
     tiles: HashMap<TileId, Option<TileData>>,
     /// GeoJSON tiles and overzoom slices shared by glyph discovery and all style layers.
-    /// Include the data tile so fallback parents cannot share the wrong slice.
-    vector_layers: std::cell::RefCell<HashMap<(TileId, TileId), Rc<Vec<mvt::Layer>>>>,
+    /// Include the data tile so fallback parents cannot share the wrong slice, and whether the
+    /// slice keeps a whole tile of buffer for points (`MapMode::Tile`).
+    vector_layers: std::cell::RefCell<HashMap<(TileId, TileId, bool), Rc<Vec<mvt::Layer>>>>,
     /// Layer buckets by (data tile, canonical tile, overscaled zoom), kept across views.
     buckets: std::cell::RefCell<HashMap<(TileId, TileId, u8), Rc<render::TileBuckets>>>,
     /// The latest `Renderer::clock` each data tile (GeoJSON: canonical tile) was needed or
@@ -551,8 +552,8 @@ impl Renderer {
             return;
         }
         self.map_mode = mode;
-        // Overzoomed tiles keep more of their parent's points in tile mode, and the symbol
-        // buckets keep the anchors in the buffer.
+        // Free the overzoom slices and symbol buckets of the previous mode (their keys include
+        // it); the glyphs needed change with the points the slices keep.
         for src in self.sources.values_mut() {
             src.vector_layers.get_mut().clear();
             src.buckets.get_mut().clear();
@@ -790,7 +791,7 @@ impl Renderer {
             let evicted: hash::HashSet<TileId> = old.into_iter().take(excess).map(|(_, id)| id).collect();
             last_used.retain(|id, _| !evicted.contains(id));
             src.tiles.retain(|id, _| !evicted.contains(id));
-            src.vector_layers.get_mut().retain(|(data, _), _| !evicted.contains(data));
+            src.vector_layers.get_mut().retain(|(data, _, _), _| !evicted.contains(data));
             src.buckets.get_mut().retain(|(data, _, _), _| !evicted.contains(data));
         }
     }
@@ -1087,6 +1088,8 @@ impl Renderer {
     }
 
     fn tile_layers(&self, src: &Source) -> Vec<(RenderTile, Option<Rc<Vec<mvt::Layer>>>, Rc<render::TileBuckets>)> {
+        // Tile mode slices overzoomed tiles with a whole tile of buffer for points.
+        let points = self.map_mode == MapMode::Tile;
         self.resolve(src)
             .0
             .into_iter()
@@ -1095,17 +1098,18 @@ impl Renderer {
                     Data::GeoJson(g) => Some(Rc::clone(
                         src.vector_layers
                             .borrow_mut()
-                            .entry((rt.canonical, rt.canonical))
+                            .entry((rt.canonical, rt.canonical, false))
                             .or_insert_with(|| Rc::new(vec![g.tile(rt.canonical.z, rt.canonical.x, rt.canonical.y)])),
                     )),
                     Data::Tiled(_) => match src.tiles.get(&data_id).cloned().flatten() {
                         Some(TileData::Vector(ls)) if data_id == rt.canonical => Some(ls),
-                        Some(TileData::Vector(ls)) => Some(Rc::clone(
-                            src.vector_layers.borrow_mut().entry((data_id, rt.canonical)).or_insert_with(|| {
-                                let points = self.map_mode == MapMode::Tile;
+                        Some(TileData::Vector(ls)) => {
+                            let slice = || {
                                 Rc::new(ls.iter().map(|l| mvt::slice_layer(l, data_id, rt.canonical, points)).collect())
-                            }),
-                        )),
+                            };
+                            let key = (data_id, rt.canonical, points);
+                            Some(Rc::clone(src.vector_layers.borrow_mut().entry(key).or_insert_with(slice)))
+                        }
                         _ => None,
                     },
                     _ => None,
@@ -2063,6 +2067,54 @@ mod tests {
         assert!(crossing > 0);
         // Placed for the view alone, labels are cut at its border.
         assert!(seam(MapMode::Static).0 > 0);
+    }
+
+    #[test]
+    fn reused_renderer_matches_fresh_renders_across_map_modes() {
+        // Overlapping icons over z1 vector tiles drawn at z3: overzoom slices keep more points
+        // in tile mode, and the symbol buckets keep the anchors in the buffer.
+        let style = r#"{"version":8,"sprite":"/sprite","sources":{"v":{"type":"vector","tiles":["/{z}/{x}/{y}"],"maxzoom":1}},"layers":[{"id":"s","type":"symbol","source":"v","source-layer":"pts","layout":{"icon-image":"marker","icon-size":8}}]}"#;
+        let png = encode_png(&[0, 0, 0, 255].repeat(64), 8, 8).unwrap();
+        let points: Vec<Vec<[i32; 2]>> = (0..160).map(|i| vec![[(i * 37) % 4096, (i * 53 * 7) % 4096]]).collect();
+        let feature =
+            |geometry| mvt::Feature { id: None, ty: mvt::GeomType::Point, properties: Default::default(), geometry };
+        let tile = mvt::encode(&[mvt::Layer {
+            name: "pts".into(),
+            extent: 4096,
+            features: points.into_iter().map(|p| feature(vec![p])).collect(),
+        }]);
+        let render = |r: &mut Renderer| {
+            for need in r.needs() {
+                let json = r#"{"marker":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#;
+                let data = match need.url.as_str() {
+                    u if u.ends_with(".json") => json.as_bytes(),
+                    u if u.ends_with(".png") => &png,
+                    _ => &tile,
+                };
+                r.provide(&need.url, Some(data));
+            }
+            assert!(r.needs().is_empty());
+            r.render().unwrap()
+        };
+        let fresh = |mode: MapMode, view: View| {
+            let mut r = Renderer::new(style, view).unwrap();
+            r.set_map_mode(mode);
+            render(&mut r)
+        };
+        let (a, b) = (View::tile(3, 1, 1, 512), View::tile(3, 2, 1, 512));
+        let mut shared = Renderer::new(style, a).unwrap();
+        let static_a = render(&mut shared);
+        assert_eq!(static_a, fresh(MapMode::Static, a));
+        shared.set_map_mode(MapMode::Tile);
+        for view in [a, b] {
+            shared.set_view(view);
+            assert_eq!(render(&mut shared), fresh(MapMode::Tile, view), "{view:?}");
+        }
+        shared.set_view(a);
+        let tile_a = render(&mut shared);
+        assert_ne!(tile_a, static_a, "the modes place the labels differently");
+        shared.set_map_mode(MapMode::Static);
+        assert_eq!(render(&mut shared), static_a);
     }
 
     #[test]
